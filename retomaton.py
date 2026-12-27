@@ -10,7 +10,6 @@ from torch import nn
 from enum import Enum, auto
 from pathlib import Path
 import glob
-from itertools import zip_longest
 
 from tqdm import tqdm
 
@@ -51,7 +50,8 @@ class RetomatonWrapper(KNNWrapper):
 
         self.generate_cur_knns = torch.tensor([], dtype=torch.int64)
         self.generate_cur_dists = torch.tensor([], dtype=torch.float32)
-        self.no_lookup_counter_history = []
+        self.lookup_count = 0
+        self.saved_lookup_count = 0
 
     def post_forward_hook(self, module, input, output):
         shift = 0 if self.is_encoder_decoder else 1
@@ -72,25 +72,32 @@ class RetomatonWrapper(KNNWrapper):
         ], axis=-1)
         captured_labels = shifted_labels[shifted_labels != -100] # (nonpad)
 
+        # A pointer can only advance from the immediately preceding target
+        # in this example. Keep these boundaries when flattening the batch.
+        starts = nonpad_mask.clone()
+        starts[:, 1:] &= ~nonpad_mask[:, :-1]
+        sequence_starts = starts[nonpad_mask].tolist()
+        if not sequence_starts:
+            return output
+
         queries = queries[nonpad_mask] # (nonpad, dim)
         lm_logits = lm_logits[nonpad_mask] # (nonpad, vocab)
 
         all_knn_probs = []
-        cur_knns = torch.tensor([], dtype=torch.int64)
-        cur_dists = torch.tensor([], dtype=torch.float32)
-        no_lookup_counter = 0
-
-        for timestep_query, label in zip_longest(queries, captured_labels):
+        empty = torch.empty(0, dtype=torch.long, device=self.device)
+        cur_knns = empty
+        for timestep_query, label, start in zip(queries, captured_labels, sequence_starts):
+            if start:
+                cur_knns = empty
             perform_search = False
             extended_pointers = None
             pointers = cur_knns + 1
 
-            if self.no_pointer or cur_knns.numel() < self.min_knns:
+            if start or self.no_pointer or cur_knns.numel() < self.min_knns:
                 perform_search = True
-                self.no_lookup_counter_history.append(no_lookup_counter)
-                no_lookup_counter = 0
+                self.lookup_count += 1
             else:
-                no_lookup_counter += 1
+                self.saved_lookup_count += 1
 
             if self.no_pointer:
                 extended_pointers = None
@@ -172,18 +179,16 @@ class RetomatonWrapper(KNNWrapper):
         return vectors_t
 
     def get_metrics(self):
-        return {'lookups_saved': np.sum(self.no_lookup_counter_history)/
-            (np.sum(self.no_lookup_counter_history) + len(self.no_lookup_counter_history)),
-        }
+        total = self.lookup_count + self.saved_lookup_count
+        return {'lookups_saved': self.saved_lookup_count / total if total else 0.0}
 
     def break_out(self):
         super().break_out()
         self.print_stats()
     
     def print_stats(self):
-        if len(self.no_lookup_counter_history) > 0:
-            saved = np.sum(self.no_lookup_counter_history) / \
-                (np.sum(self.no_lookup_counter_history) + len(self.no_lookup_counter_history))
+        if self.lookup_count or self.saved_lookup_count:
+            saved = self.get_metrics()['lookups_saved']
             logger.info(f'Lookups saved: {saved*100}%')
 
     def cluster_dstore(self, num_clusters, sample_size, model, batch_size=500000):
