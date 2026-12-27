@@ -53,7 +53,11 @@ class KNNWrapper(object):
         self.knn_sim_func = DIST.l2 if knn_sim_func is None else knn_sim_func
         self.knn_keytype = KEY_TYPE.last_ffn_input if knn_keytype is None else knn_keytype
         self.no_load_keys = no_load_keys
-        self.recompute_dists = recompute_dists
+        # The datastore's FAISS index retrieves by squared L2. Dot scoring
+        # needs the original keys to rerank those candidates.
+        self.recompute_dists = recompute_dists or self.knn_sim_func == DIST.dot
+        if self.recompute_dists and no_load_keys:
+            raise ValueError("Scoring from stored keys requires --no_load_keys false")
         self.move_dstore_to_mem = move_dstore_to_mem
         self.knn_gpu = knn_gpu and torch.cuda.is_available() and torch.cuda.device_count() > 0
 
@@ -149,10 +153,13 @@ class KNNWrapper(object):
         self.register_hook(final_layer, self.post_forward_hook)
         self.vocab_size = final_layer.out_features
 
+    def _neighbor_scores(self, dists):
+        return dists if self.knn_sim_func == DIST.dot else -dists
+
     def get_knns(self, queries):
         if not self.knn_gpu:
             queries = queries.cpu()
-        dists, knns = self.index.search(queries, self.k)
+        dists, knns = self.index.search(queries.float(), self.k)
         dists, knns = dists.to(self.device), knns.to(self.device)
         return dists, knns
 
@@ -183,15 +190,28 @@ class KNNWrapper(object):
         
         dists, knns = self.get_knns(queries) # (nonpad batch * time, k)
         if self.recompute_dists:
-            knns_vecs = torch.from_numpy(self.keys[knns]).to(self.device)
+            knns_vecs = self._lookup(self.keys, knns)
             dists = self.dist_func(queries, knns_vecs) 
         
-        neg_dists = -dists
-        knn_log_probs, _ = self.knns_to_log_prob(knns, neg_dists)
+        scores = self._neighbor_scores(dists)
+        # FAISS pads incomplete searches with -1. A recomputed score for
+        # that ID would otherwise give weight to the last datastore entry.
+        valid = knns >= 0
+        has_hits = valid.any(dim=-1, keepdim=True)
+        scores = scores.masked_fill(~valid, -torch.inf)
+        scores = scores.masked_fill(~has_hits, 0.)  # avoid softmax of all -inf
+        knn_log_probs, _ = self.knns_to_log_prob(knns, scores)
         
         interpolated_scores = KNNWrapper.interpolate(knn_log_probs, lm_logits, self.lmbda) # (nonpad, vocab)
-        output[nonpad_mask] = interpolated_scores
+        output[nonpad_mask] = torch.where(has_hits, interpolated_scores, lm_logits).to(output.dtype)
         return output 
+
+    def _lookup(self, store, knns):
+        if torch.is_tensor(store):
+            return store[knns]
+        # NumPy needs CPU indices. An explicit array preserves singleton axes
+        # and indexes only the requested rows of a memory-mapped datastore.
+        return torch.from_numpy(store[knns.cpu().numpy()]).to(self.device)
 
     def knns_to_log_prob(self, knns, neg_dists):
         probs = torch.nn.functional.softmax(neg_dists / self.knn_temperature, dim=-1)
@@ -227,7 +247,7 @@ class KNNWrapper(object):
         # query: (batch, beams, dim)
         # keys:  (batch, 1, time, dim)
         # returns: (batch, beams, time)
-        return torch.sum((query.unsqueeze(-2) * keys), dim=-1)
+        return torch.sum(query.float().unsqueeze(-2) * keys, dim=-1)
 
 
     @staticmethod

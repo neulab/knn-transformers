@@ -233,6 +233,11 @@ To encourage the RetoMaton model to perform a full kNN search more frequently an
 
 Additional possible test-time tunable hyperparameters are `--lmbda` (the interpolation factor between the datastore and the base LM), `--k` (the number of retrieved nearest neighbors) and `--knn_temp` (the softmax temperature when converting the nearest-neighbor distances into a probability distribution).
 
+To rerank the L2 shortlist by dot product, use `--knn_sim_func dot --no_load_keys false`.
+This recomputes scores from stored keys even when `--recompute_dists` is omitted.
+FAISS still retrieves the candidates by squared L2, so this does not perform a global
+maximum inner product search. Loading the keys can require additional memory.
+
 ### Step 5: Adding clustering
 
 RetoMaton can work without clusters, in which is utilizes its pointers only.

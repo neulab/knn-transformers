@@ -105,6 +105,9 @@ class RetomatonWrapper(KNNWrapper):
                 pointers=extended_pointers,
                 perform_search=perform_search)
 
+            if knns.numel() == 0:
+                # Mixing the LM with itself leaves an empty lookup unchanged.
+                cur_knn_log_prob = lm_logits[len(all_knn_probs)]
             all_knn_probs.append(cur_knn_log_prob)
             
             if not self.no_pointer and label is not None:
@@ -114,7 +117,7 @@ class RetomatonWrapper(KNNWrapper):
                 cur_knns = cur_knns[cur_dists.argsort(descending=True)]
 
         interpolated_scores = KNNWrapper.interpolate(torch.stack(all_knn_probs), lm_logits, self.lmbda) # (nonpad, vocab)
-        output[nonpad_mask] = interpolated_scores
+        output[nonpad_mask] = interpolated_scores.to(output.dtype)
         return output
 
     def get_knn_log_prob(self, query, pointers, perform_search):
@@ -125,22 +128,25 @@ class RetomatonWrapper(KNNWrapper):
         
         if perform_search:
             dists, knns = self.get_knns(query.unsqueeze(0)) # (1, k)
-            dists, knns = dists.squeeze(0), knns.squeeze(0) # (k, )
+            # Discard FAISS padding before it can become a pointer to row 0.
+            valid = knns >= 0
+            dists, knns = dists[valid], knns[valid]
             if pointers is not None and pointers.numel() > 0:
                 knns = torch.cat([knns, pointers], axis=-1)
-                dists = torch.cat([dists, pointer_dists], axis=-1)
+                if not self.recompute_dists:
+                    dists = torch.cat([dists, pointer_dists], axis=-1)
         else:
             knns = pointers
             dists = pointer_dists
 
         if self.recompute_dists:
-            knns_vecs = torch.from_numpy(self.keys[knns]).to(self.device)
+            knns_vecs = self._lookup(self.keys, knns)
             dists = self.dist_func(query, knns_vecs) 
         
-        neg_dists = -dists       
-        knn_log_probs, vals_at_knns = self.knns_to_log_prob(knns, neg_dists)
+        scores = self._neighbor_scores(dists)
+        knn_log_probs, vals_at_knns = self.knns_to_log_prob(knns, scores)
         
-        return knn_log_probs, knns, neg_dists, vals_at_knns
+        return knn_log_probs, knns, scores, vals_at_knns
 
     def extend_pointers_using_clusters(self, pointers):
         if pointers.numel() == 0:
