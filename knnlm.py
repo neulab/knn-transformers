@@ -72,7 +72,7 @@ class KNNWrapper(object):
             DIST.l2: KNNWrapper.l2,
             DIST.dot: KNNWrapper.dotprod,
         }
-        self.dist_func = dist_type_to_dist_func[knn_sim_func] # l2 or dot product function
+        self.dist_func = dist_type_to_dist_func[self.knn_sim_func] # l2 or dot product function
 
 
     def setup_faiss(self):
@@ -106,7 +106,6 @@ class KNNWrapper(object):
                                   shape=(self.dstore_size, self.dimension))
         self.vals = np.memmap(f'{keys_vals_prefix}_vals.npy', dtype=np.int32, mode='r',
                               shape=(self.dstore_size, 1))
-        # self.vals = torch.from_numpy(self.vals).to(self.device)
 
         # If you wish to load all the keys into memory
         # CAUTION: Only do this if your RAM can handle it!
@@ -183,7 +182,7 @@ class KNNWrapper(object):
         
         dists, knns = self.get_knns(queries) # (nonpad batch * time, k)
         if self.recompute_dists:
-            knns_vecs = torch.from_numpy(self.keys[knns]).to(self.device)
+            knns_vecs = self._lookup(self.keys, knns)
             dists = self.dist_func(queries, knns_vecs) 
         
         neg_dists = -dists
@@ -193,9 +192,16 @@ class KNNWrapper(object):
         output[nonpad_mask] = interpolated_scores
         return output 
 
+    def _lookup(self, store, knns):
+        if torch.is_tensor(store):
+            return store[knns]
+        # NumPy needs CPU indices. An explicit array preserves singleton axes
+        # and indexes only the requested rows of a memory-mapped datastore.
+        return torch.from_numpy(store[knns.cpu().numpy()]).to(self.device)
+
     def knns_to_log_prob(self, knns, neg_dists):
         probs = torch.nn.functional.softmax(neg_dists / self.knn_temperature, dim=-1)
-        vals_at_knns = self.vals[knns].squeeze(-1) # (nonpad batch * time, k)
+        vals_at_knns = self._lookup(self.vals, knns).squeeze(-1).long() # (nonpad batch * time, k)
         knn_log_probs = torch.full(size=(vals_at_knns.shape[:-1] + (self.vocab_size,)), fill_value=0.0).to(self.device) \
             .scatter_add(dim=-1, index=vals_at_knns, src=probs).log() # (nonpad_batch * time, vocab)
         knn_log_probs = torch.nan_to_num(knn_log_probs, nan=None, neginf=-10000.0)

@@ -134,7 +134,7 @@ class RetomatonWrapper(KNNWrapper):
             dists = pointer_dists
 
         if self.recompute_dists:
-            knns_vecs = torch.from_numpy(self.keys[knns]).to(self.device)
+            knns_vecs = self._lookup(self.keys, knns)
             dists = self.dist_func(query, knns_vecs) 
         
         neg_dists = -dists       
